@@ -14,7 +14,7 @@ from config import Config, build_uri
 from log_source import parse_slow_line, read_logs
 from models import ServerState, SlowQuery
 from utils import is_desktop_client, ns_db
-from web import copy_button, filter_html, repro_command, slowest_table
+from web import copy_button, filter_html, proxy_prefix, repro_command, slowest_table
 
 
 SLOW_LINE = json.dumps({
@@ -102,6 +102,16 @@ class MonitorTest(unittest.TestCase):
         self.assertIn('name="exclude_gui" value="1" checked', form)
         self.assertIn("exclude_gui=1", form)
         self.assertEqual(ns_db("fu20250805.logs"), "fu20250805")
+
+    def test_proxy_prefix(self):
+        """反向代理前缀校验与页面链接拼接正确。"""
+        self.assertEqual(proxy_prefix("/mongo_monitor/"), "/mongo_monitor")
+        self.assertEqual(proxy_prefix(""), "")
+        self.assertEqual(proxy_prefix("/mongo_monitor\"/><script>"), "")
+        self.assertEqual(proxy_prefix("mongo_monitor"), "")
+        form = filter_html(24, 100, 20, 60, prefix="/mongo_monitor")
+        self.assertIn('action="/mongo_monitor/"', form)
+        self.assertIn('href="/mongo_monitor/api/slow?', form)
 
     def test_desktop_client_filter(self):
         """默认排除 Compass 等桌面客户端，可显式关闭过滤。"""

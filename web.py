@@ -3,6 +3,7 @@
 import base64
 import html
 import json
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
@@ -68,6 +69,14 @@ def esc(value: object) -> str:
     return html.escape(str(value or ""), quote=True)
 
 
+def proxy_prefix(raw: str) -> str:
+    """校验反向代理传入的 URL 前缀（如 /mongo_monitor），非法则忽略。"""
+    prefix = raw.strip().rstrip("/")
+    if not prefix or not re.fullmatch(r"/[A-Za-z0-9/_.-]*", prefix):
+        return ""
+    return prefix
+
+
 def fmt_ts(ts) -> str:
     """格式化 UTC 时间。"""
     return ts.strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
@@ -126,7 +135,7 @@ def status_html(state: ServerState, errors: list[str]) -> str:
 def filter_html(
     hours: float, min_millis: int, top_n: int, refresh: int,
     db: str = "", databases: list[str] | tuple[str, ...] = (),
-    exclude_gui: bool = True,
+    exclude_gui: bool = True, prefix: str = "",
 ) -> str:
     """渲染时间窗口、数据库、阈值与桌面客户端筛选表单。"""
     options = [(1, "最近 1 小时"), (6, "最近 6 小时"), (24, "最近 24 小时"),
@@ -140,9 +149,10 @@ def filter_html(
         for name in databases
     )
     gui_flag = 1 if exclude_gui else 0
-    api_url = (f"/api/slow?hours={hours}&db={quote(db, safe='')}&min_millis={min_millis}"
+    base = esc(prefix)
+    api_url = (f"{base}/api/slow?hours={hours}&db={quote(db, safe='')}&min_millis={min_millis}"
                f"&top={top_n}&exclude_gui={gui_flag}")
-    return f"""<form class="filters" method="get" action="/">
+    return f"""<form class="filters" method="get" action="{base}/">
       <label>时间范围 <select name="hours">{sel}</select></label>
       <label>数据库 <select name="db">{db_sel}</select></label>
       <label>最小耗时(ms) <input type="number" name="min_millis" min="0" value="{min_millis}"></label>
@@ -189,7 +199,7 @@ def groups_table(items: list[QueryGroup]) -> str:
     return f'<table>{head}{"".join(rows) or "<tr><td colspan=8>暂无数据</td></tr>"}</table>'
 
 
-def render_page(report: Report, cfg: Config) -> str:
+def render_page(report: Report, cfg: Config, prefix: str = "") -> str:
     """拼出完整 HTML 页面（无外部依赖）。"""
     total = sum(q.millis for q in report.slowest)
     avg = round(total / len(report.slowest)) if report.slowest else 0
@@ -217,7 +227,7 @@ code{{font-size:11px;word-break:break-all;color:#57606a}} .ms{{color:#cf222e}}
 </style></head><body>
 <header><h1>MongoDB 慢查询监控</h1><span>生成时间 {fmt_ts(report.generated_at)} UTC · 窗口 {report.window_hours or "全部"}h · ≥{report.min_millis}ms{f' · 库 {esc(report.db)}' if report.db else ''}{' · 已排除桌面客户端' if report.exclude_gui else ''}</span></header>
 <main>{status_html(report.state, report.errors)}
-{filter_html(report.window_hours, report.min_millis, report.top_n, cfg.refresh_seconds, report.db, report.databases, report.exclude_gui)}
+{filter_html(report.window_hours, report.min_millis, report.top_n, cfg.refresh_seconds, report.db, report.databases, report.exclude_gui, prefix)}
 <div class="summary">Top {len(report.slowest)} 条最大耗时 {fmt_num(report.slowest[0].millis) if report.slowest else 0}ms · 平均 {fmt_num(avg)}ms · 当前长操作 {len(report.current_ops)} 条 · 点「复制」可在本地 mongosh 复现</div>
 <h2>最慢的查询（单条明细）</h2>{slowest_table(report.slowest)}
 <h2>最慢的查询模式（按次数 / 累计耗时聚合）</h2>{groups_table(report.groups)}
@@ -263,8 +273,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
         }
 
     def do_GET(self) -> None:
-        """路由：/、/api/slow、/healthz。"""
+        """路由：/、/api/slow、/healthz；兼容反向代理挂载在子路径下。"""
+        prefix = proxy_prefix(self.headers.get("X-Forwarded-Prefix", ""))
         path = urlsplit(self.path).path
+        if prefix:
+            if path == prefix:
+                path = "/"
+            elif path.startswith(prefix + "/"):
+                path = path[len(prefix):]
         if path == "/healthz":
             return self._send(200, "ok\n", "text/plain; charset=utf-8")
         if path not in ("/", "/api/slow"):
@@ -279,7 +295,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if path == "/api/slow":
             return self._send(200, json.dumps(report.to_dict(), ensure_ascii=False, indent=2),
                               "application/json; charset=utf-8")
-        self._send(200, render_page(report, self.cfg), "text/html; charset=utf-8")
+        self._send(200, render_page(report, self.cfg, prefix), "text/html; charset=utf-8")
 
 
 def create_server(cfg: Config, source: MongoSource) -> ThreadingHTTPServer:
